@@ -173,6 +173,20 @@ class YouTube:
             snippet["position"] = position
         self.http.request("POST", f"{API}/playlistItems", params={"part": "snippet"}, json={"snippet": snippet})
 
+    def update_status(self, video_id: str, changes: dict) -> dict:
+        """Sửa phần status của video. YouTube ghi đè cả phần status nên phải gửi lại các trường hiện có."""
+        cur = self.video_status(video_id)
+        if cur is None:
+            raise ApiError(404, "notFound", f"Không thấy video {video_id}")
+        st = cur["status"]
+        body = {k: st[k] for k in ("privacyStatus", "publishAt", "license", "embeddable",
+                                   "publicStatsViewable", "selfDeclaredMadeForKids", "containsSyntheticMedia")
+                if k in st}
+        body.update(changes)
+        r = self.http.request("PUT", f"{API}/videos", params={"part": "status"},
+                              json={"id": video_id, "status": body})
+        return r.json()["status"]
+
     def video_status(self, video_id: str):
         data = self.http.request("GET", f"{API}/videos", params={
             "part": "status,snippet,processingDetails", "id": video_id}).json()

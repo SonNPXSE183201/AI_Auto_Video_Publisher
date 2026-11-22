@@ -75,6 +75,9 @@ class Runner:
                 row = self.db.job(j.key)
                 if row and row["status"] == S.DA_LEN_LICH:
                     try:
+                        if not row["thumb_done"]:
+                            drive, yt = self.clients.get(j.account)
+                            self._try_thumbnail(j, drive, yt, row)
                         if self._verify(j, row, now):
                             summary["verified"] += 1
                     except (ApiError, AuthError) as e:
@@ -210,14 +213,7 @@ class Runner:
 
         row = self.db.job(j.key)
         vid = row["video_id"]
-        # thumbnail
-        if not row["thumb_done"] and (j.thumb_url or (j.thumb_folder and j.thumb_pattern)):
-            fid = file_id_from_url(j.thumb_url) if j.thumb_url else drive.find(j.thumb_folder, j.thumb_pattern)["id"]
-            img, mime = prepare_thumbnail(drive.read_all(fid))
-            yt.set_thumbnail(vid, img, mime)
-            self.db.add_quota(self.cost("thumbnail"))
-            self.db.upsert(j.key, thumb_done=1)
-            self.db.event(j.sheet, j.ep.get("episode_key"), "THUMBNAIL", row["status"], row["status"], 0, "Đã đặt thumbnail", vid)
+        self._try_thumbnail(j, drive, yt, row)
         # playlist
         playlist_id = self._ensure_playlist(j, yt)
         if playlist_id and not row["playlist_done"]:
@@ -225,10 +221,32 @@ class Runner:
             self.db.upsert(j.key, playlist_done=1, playlist_id=playlist_id)
 
         final = S.DA_LEN_LICH if (j.publish_at and j.privacy_final == "public") else S.DA_DANG
+        cur = self.db.job(j.key)
+        note = cur["last_error"] if not cur["thumb_done"] else None  # giữ ghi chú thiếu thumbnail
         self.set_status(j, final, "Đã lên lịch " + j.publish_at.isoformat() if final == S.DA_LEN_LICH
                         else f"Đã đăng ({j.privacy_final})",
-                        upload_url=None, attempts=0, last_error=None,
+                        upload_url=None, attempts=0, last_error=note,
                         published_at=now_iso() if final == S.DA_DANG else None)
+
+    def _try_thumbnail(self, j: Job, drive: Drive, yt: YouTube, row) -> bool:
+        """Đặt thumbnail nếu có. Thiếu ảnh trên Drive thì bỏ qua, lượt sau thử lại."""
+        if row["thumb_done"] or not (j.thumb_url or (j.thumb_folder and j.thumb_pattern)):
+            return False
+        try:
+            fid = file_id_from_url(j.thumb_url) if j.thumb_url else drive.find(j.thumb_folder, j.thumb_pattern)["id"]
+        except FileNotFoundError:
+            msg = f"Chưa thấy thumbnail '{j.thumb_pattern or j.thumb_url}' trên Drive; sẽ thử lại lượt sau"
+            if row["last_error"] != msg:
+                log.warning("[%s] %s", j.key, msg)
+                self.db.upsert(j.key, last_error=msg)
+            return False
+        img, mime = prepare_thumbnail(drive.read_all(fid))
+        yt.set_thumbnail(row["video_id"], img, mime)
+        self.db.add_quota(self.cost("thumbnail"))
+        self.db.upsert(j.key, thumb_done=1, last_error=None)
+        self.db.event(j.sheet, j.ep.get("episode_key"), "THUMBNAIL", row["status"], row["status"], 0,
+                      "Đã đặt thumbnail", row["video_id"])
+        return True
 
     def _uploaded(self, j: Job, video: dict):
         vid = video["id"]

@@ -77,10 +77,25 @@ def _check_file(j):
         print(f"        video: LỖI {e}")
 
 
+def acquire_single_instance_lock():
+    """Chỉ cho 1 tiến trình run chạy, tránh 2 bản cùng upload một tập."""
+    import msvcrt
+    fh = open(settings.APP_DIR / "run.lock", "a+")
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        print("Tool đang chạy ở một cửa sổ khác. Đóng cửa sổ đó trước nếu muốn chạy lại.")
+        sys.exit(1)
+    return fh  # giữ file mở suốt thời gian chạy
+
+
 def cmd_run(args):
     from publisher.runner import Runner
+    _lock = acquire_single_instance_lock()  # noqa: F841
     runner = Runner(args.excel)
     log = logging.getLogger("publisher")
+    log.info("Tool bắt đầu chạy (mỗi %d phút một lượt). Đóng cửa sổ này để dừng.", args.interval)
     while True:
         try:
             summary = runner.run_once()
