@@ -27,3 +27,8 @@ Token và database được lưu ở `%APPDATA%\StoryPublisher\`, không nằm t
 - Tắt máy giữa chừng thì lần chạy sau tool upload tiếp từ chỗ đang dở.
 - Tập bị `LOI` sau 3 lần: sửa dữ liệu rồi đặt `yt_status = CHUA_DANG` để chạy lại.
 - Nếu Excel đang mở, tool vẫn đọc được nhưng chỉ ghi trạng thái khi bạn đóng file. Trạng thái được giữ trong database nên không bị mất.
+
+## Bản chạy trên VPS (24/7)
+
+Xem thư mục [`vps/`](vps/) và hướng dẫn chi tiết từng bước tại [`vps/HUONG_DAN.md`](vps/HUONG_DAN.md):
+tạo VPS miễn phí trên Google Cloud, chuyển Excel sang Google Sheet, cài đặt bằng một cú bấm đúp.

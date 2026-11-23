@@ -1,0 +1,8 @@
+# Bí mật — KHÔNG đưa lên GitHub
+client_secret*.json
+token*.json
+*.db
+windows/vps.txt
+__pycache__/
+*.pyc
+.venv/
