@@ -10,7 +10,7 @@ from .gclient import GoogleHttp
 
 API = "https://sheets.googleapis.com/v4/spreadsheets"
 SERIES_MARKERS = {"SERIES_SHEET_V2", "SERIES_SHEET_V3"}
-HEADER_ROW, FIRST_ROW, LAST_ROW = 6, 7, 106
+HEADER_ROW, FIRST_ROW, LAST_ROW = 6, 7, 506
 CB_HEADER_ROW, CB_FIRST_ROW = 4, 6
 DATE_COLUMNS = {"yt_date", "start_date", "yt_recording_date", "tt_date"}
 EPOCH = date(1899, 12, 30)  # ngày gốc của số ngày trong Google Sheets / Excel

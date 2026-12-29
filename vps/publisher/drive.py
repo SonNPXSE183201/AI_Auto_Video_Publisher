@@ -34,7 +34,7 @@ class Drive:
 
     def meta(self, file_id: str) -> dict:
         r = self.http.request("GET", f"{API}/{file_id}", params={
-            "fields": "id,name,size,mimeType,trashed", "supportsAllDrives": "true"})
+            "fields": "id,name,size,mimeType,trashed,videoMediaMetadata(durationMillis)", "supportsAllDrives": "true"})
         m = r.json()
         if m.get("trashed"):
             raise ApiError(410, "trashed", f"File {m.get('name')} đang nằm trong thùng rác")
@@ -47,7 +47,7 @@ class Drive:
         while True:
             params = {
                 "q": f"'{folder_id}' in parents and trashed=false",
-                "fields": "nextPageToken,files(id,name,size,mimeType)",
+                "fields": "nextPageToken,files(id,name,size,mimeType,videoMediaMetadata(durationMillis))",
                 "pageSize": 1000, "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
             }
             if token:

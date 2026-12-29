@@ -10,6 +10,8 @@ from .sheet_io import SheetBook, a1
 from .gclient import ApiError, GoogleHttp, QuotaExceeded
 from .planner import Job, plan, yes
 from .youtube import SessionExpired, YouTube, prepare_thumbnail
+from . import cutter
+from .thumbbadge import redraw_badge
 
 log = logging.getLogger("publisher")
 S = settings
@@ -39,6 +41,8 @@ class Runner:
         self.db = db or DB()
         self.clients = Clients()
         self.paused = False
+        self._pl_tried = {}  # job_key → lần cuối thử thêm playlist
+        self._pl_recent = {}  # playlist_id → video vừa chèn (bù cho danh sách YouTube trả chậm)
 
     # ------------------------------------------------------------------ helpers
     def cost(self, name):
@@ -71,6 +75,9 @@ class Runner:
         jobs = plan(wb)
         now = datetime.now(timezone.utc)
         summary = {"uploaded": 0, "verified": 0, "errors": 0, "waiting": 0, "quota_stop": False}
+        # Mỗi lượt đọc lại danh sách file Drive, để thấy video/thumbnail mới thả lên sau khi tool khởi động
+        for drive, _yt in self.clients._c.values():
+            drive._folders.clear()
         self.paused = yes(wb.config.get("tam_dung"))
         if self.paused:
             log.info("Sheet CAU_HINH đang đặt tam_dung = YES → không upload tập mới (vẫn kiểm tra tập đã lên lịch).")
@@ -89,6 +96,12 @@ class Runner:
                         if not row["thumb_done"]:
                             drive, yt = self.clients.get(j.account)
                             self._try_thumbnail(j, drive, yt, row)
+                        last = self._pl_tried.get(j.key)
+                        if not row["playlist_done"] and (not last or now - last > timedelta(hours=1)):
+                            _, yt = self.clients.get(j.account)
+                            if self._playlist_step(j, yt, self.db.job(j.key)) is None and row["thumb_done"]:
+                                self.db.upsert(j.key, last_error=None)
+                            row = self.db.job(j.key)
                         if self._verify(j, row, now):
                             summary["verified"] += 1
                     except (ApiError, AuthError) as e:
@@ -121,7 +134,8 @@ class Runner:
                 summary["waiting"] += 1
                 continue
             due.append(j)
-        due.sort(key=lambda x: x.publish_at or now)
+        # yt_priority nhỏ hơn được upload trước; cùng mức thì giờ phát sớm hơn trước
+        due.sort(key=lambda x: (x.priority, x.publish_at or now))
 
         if not dry_run and not self.paused:
             for j in due:
@@ -144,6 +158,14 @@ class Runner:
                     self.fail(j, str(e))
                     summary["errors"] += 1
                     break
+                except FileNotFoundError as e:
+                    # Video chưa có trên Drive (đang sản xuất): chờ, không tính là lỗi, lượt sau tự thử lại.
+                    # Nếu tới sát giờ phát vẫn chưa có, bước kiểm tra giờ phát ở trên sẽ báo LOI.
+                    msg = f"Chờ video: {e}; lượt sau tự thử lại"
+                    if (self.db.job(j.key) or {"last_error": None})["last_error"] != msg[:500]:
+                        log.warning("[%s] %s", j.key, msg)
+                        self.set_status(j, S.CHUA_DANG, msg, last_error=msg[:500])
+                    summary["waiting"] += 1
                 except Exception as e:  # noqa: BLE001 - ghi lỗi từng tập, tiếp tục tập khác
                     log.exception("Lỗi khi xử lý %s", j.key)
                     self.fail(j, f"{e.__class__.__name__}: {e}")
@@ -189,15 +211,36 @@ class Runner:
 
         if not row["video_id"]:
             # nguồn video
-            if row["file_id"]:
+            cut = j.cut_start is not None or j.cut_end is not None
+            local = None
+            if row["file_id"] and not cut:
                 meta = {"id": row["file_id"], "name": row["file_name"], "size": row["file_size"]}
                 meta["mimeType"] = "video/*"
             else:
-                fid = file_id_from_url(j.video_url) if j.video_url else None
+                fid = row["file_id"] or (file_id_from_url(j.video_url) if j.video_url else None)
                 if j.video_url and not fid:
                     raise ValueError(f"Không đọc được ID Drive từ video_url: {j.video_url}")
                 meta = drive.meta(fid) if fid else drive.find(j.video_folder, j.video_pattern)
+                secs = int((meta.get("videoMediaMetadata") or {}).get("durationMillis") or 0) / 1000
+                if cut:
+                    local = cutter.cut_path(j.key)
+                    if not local.exists():
+                        if row["upload_url"]:
+                            # file tạm đã mất (VPS khởi động lại...): cắt lại và mở phiên upload mới
+                            self.db.upsert(j.key, upload_url=None, bytes_done=0)
+                        cutter.make_cut(drive.http, meta["id"], j.cut_start, j.cut_end, local,
+                                        int(meta.get("size") or 0), secs)
+                    meta = {"id": meta["id"], "mimeType": meta.get("mimeType"),
+                            "name": f"{meta['name']} [{cutter.fmt(j.cut_start)}-"
+                                    f"{cutter.fmt(j.cut_end) if j.cut_end else 'hết'}]",
+                            "size": local.stat().st_size}
+                    if row["file_size"] and int(row["file_size"]) != meta["size"]:
+                        self.db.upsert(j.key, upload_url=None, bytes_done=0)
+                elif secs > cutter.SAFE_MAX_SECONDS:
+                    raise ValueError(f"Video dài {cutter.fmt(secs)}, YouTube sẽ xoá video dài hơn 12 tiếng. "
+                                     "Hãy chia thành 2 phần bằng cột cut_start / cut_end.")
                 self.db.upsert(j.key, file_id=meta["id"], file_name=meta["name"], file_size=int(meta["size"]))
+                row = self.db.job(j.key)
             size = int(meta["size"])
 
             playlist_id = self._ensure_playlist(j, yt)
@@ -237,21 +280,21 @@ class Runner:
                             log.info("[%s] %d%%", j.key, pct)
                             self._show_progress(j, pct)
 
-                video = yt.upload_stream(url, size, lambda a, b: drive.read_range(meta["id"], a, b), start, progress)
+                reader = cutter.read_local(local) if local else (lambda a, b: drive.read_range(meta["id"], a, b))
+                video = yt.upload_stream(url, size, reader, start, progress)
                 self._uploaded(j, video)
+            if local:
+                local.unlink(missing_ok=True)
 
         row = self.db.job(j.key)
         vid = row["video_id"]
         self._try_thumbnail(j, drive, yt, row)
         # playlist
-        playlist_id = self._ensure_playlist(j, yt)
-        if playlist_id and not row["playlist_done"]:
-            self._add_to_playlist(j, yt, playlist_id, vid)
-            self.db.upsert(j.key, playlist_done=1, playlist_id=playlist_id)
+        pl_note = self._playlist_step(j, yt, row)
 
         final = S.DA_LEN_LICH if (j.publish_at and j.privacy_final == "public") else S.DA_DANG
         cur = self.db.job(j.key)
-        note = cur["last_error"] if not cur["thumb_done"] else None  # giữ ghi chú thiếu thumbnail
+        note = cur["last_error"] if not cur["thumb_done"] else pl_note  # giữ ghi chú thiếu thumbnail/playlist
         self.set_status(j, final, "Đã lên lịch " + j.publish_at.isoformat() if final == S.DA_LEN_LICH
                         else f"Đã đăng ({j.privacy_final})",
                         upload_url=None, attempts=0, last_error=note,
@@ -269,7 +312,18 @@ class Runner:
                 log.warning("[%s] %s", j.key, msg)
                 self.db.upsert(j.key, last_error=msg)
             return False
-        img, mime = prepare_thumbnail(drive.read_all(fid))
+        raw = drive.read_all(fid)
+        if j.badge_text:
+            try:
+                redrawn = redraw_badge(raw, j.badge_text)
+            except Exception as e:  # noqa: BLE001 - lỗi vẽ thì vẫn dùng ảnh gốc
+                log.warning("[%s] Không vẽ lại được số tập trên thumbnail: %s", j.key, e)
+                redrawn = None
+            if redrawn:
+                raw = redrawn
+            else:
+                log.warning("[%s] Không tìm thấy ô số tập trên thumbnail, dùng ảnh gốc", j.key)
+        img, mime = prepare_thumbnail(raw)
         yt.set_thumbnail(row["video_id"], img, mime)
         self.db.add_quota(self.cost("thumbnail"))
         self.db.upsert(j.key, thumb_done=1, last_error=None)
@@ -303,19 +357,59 @@ class Runner:
         log.info("Đã tạo playlist %s cho %s", pid, j.sheet)
         return pid
 
+    def _playlist_step(self, j: Job, yt: YouTube, row):
+        """Thêm video vào playlist. Lỗi playlist không làm hỏng tập (video đã upload xong):
+        ghi chú lại và để bước kiểm tra tập đã lên lịch thử lại sau (tối đa 1 lần/giờ)."""
+        if row["playlist_done"] or not row["video_id"]:
+            return None
+        self._pl_tried[j.key] = datetime.now(timezone.utc)
+        try:
+            playlist_id = self._ensure_playlist(j, yt)
+            if not playlist_id:
+                return None
+            self._add_to_playlist(j, yt, playlist_id, row["video_id"])
+        except QuotaExceeded:
+            raise
+        except ApiError as e:
+            msg = f"Chưa thêm được vào playlist ({e.reason}): {e.message}"[:500]
+            log.warning("[%s] %s; sẽ thử lại sau", j.key, msg)
+            self.db.upsert(j.key, last_error=msg)
+            return msg
+        self.db.upsert(j.key, playlist_done=1, playlist_id=playlist_id)
+        return None
+
     def _add_to_playlist(self, j: Job, yt: YouTube, pid: str, vid: str):
         existing = yt.playlist_video_ids(pid)
         self.db.add_quota(self.cost("list"))
         if vid in existing:
             return
         taps = self.db.tap_by_video(j.sheet)
+        # YouTube trả danh sách chậm vài chục giây: video vừa chèn ở lượt trước có thể chưa hiện ra.
+        # Ghép chúng vào đúng chỗ để tính vị trí, tránh đảo thứ tự khi chèn nhiều phần liên tiếp.
+        recent = self._pl_recent.setdefault(pid, [])
+        for rv in recent:
+            if rv not in existing and rv in taps:
+                k = next((i for i, o in enumerate(existing) if o in taps and taps[o] > taps[rv]), len(existing))
+                existing.insert(k, rv)
         position = None
         for i, other in enumerate(existing):
             if other in taps and taps[other] > j.tap_so:
                 position = i
                 break
-        yt.insert_playlist_item(pid, vid, position)
+        try:
+            yt.insert_playlist_item(pid, vid, position)
+        except ApiError as e:
+            if e.reason != "manualSortRequired" or position is None:
+                raise
+            # Playlist không để "Thủ công" → YouTube không cho chèn theo vị trí; thêm vào cuối
+            log.warning("[%s] Playlist %s không sắp xếp thủ công, thêm Phần %s vào cuối danh sách. "
+                        "Đổi playlist sang 'Thủ công' trong YouTube Studio để tool tự xếp đúng thứ tự.",
+                        j.key, pid, j.tap_so)
+            self.db.add_quota(self.cost("playlist_insert"))
+            yt.insert_playlist_item(pid, vid, None)
         self.db.add_quota(self.cost("playlist_insert"))
+        recent.append(vid)
+        del recent[:-20]
 
     def _reschedule(self, j: Job, row, now) -> bool:
         """Sheet đổi yt_date/yt_time của tập đã lên lịch → cập nhật publishAt trên YouTube."""

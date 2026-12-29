@@ -97,6 +97,10 @@ class Job:
     thumb_url: str = None
     thumb_folder: str = None
     thumb_pattern: str = None
+    cut_start: float = None      # giây; có cut_start/cut_end → chỉ upload đoạn này của file Drive
+    cut_end: float = None
+    priority: int = 100          # nhỏ hơn = upload trước (cột yt_priority)
+    badge_text: str = None       # chữ vẽ lại lên ô đỏ của thumbnail (thumb_badge_template ở CAU_HINH_BO)
     errors: list = field(default_factory=list)
     eligible: bool = False   # approved + youtube_enable
     reason_skip: str = ""
@@ -297,4 +301,28 @@ def _build(s: Series, ep: Episode, cfg, default_tz, title_max, now) -> Job:
             j.thumb_pattern = render(j.thumb_pattern, j.context())
         except (ValueError, KeyError) as e:
             j.errors.append(f"thumb_name_pattern lỗi: {e}")
+    badge = ep.get("thumb_badge") or s.c("thumb_badge_template")
+    if badge:
+        try:
+            j.badge_text = render(badge, j.context()).strip() or None
+        except (ValueError, KeyError, IndexError) as e:
+            j.errors.append(f"thumb_badge_template lỗi: {e}")
+
+    # Cắt 1 đoạn của file (file gốc dài hơn 12 tiếng)
+    from .cutter import parse_seconds, SAFE_MAX_SECONDS
+    try:
+        j.cut_start = parse_seconds(ep.get("cut_start"))
+        j.cut_end = parse_seconds(ep.get("cut_end"))
+        if j.cut_start is not None or j.cut_end is not None:
+            j.cut_start = j.cut_start or 0.0
+            if j.cut_end is not None and j.cut_end <= j.cut_start:
+                j.errors.append("cut_end phải lớn hơn cut_start")
+            elif j.cut_end is not None and j.cut_end - j.cut_start > SAFE_MAX_SECONDS:
+                j.errors.append("Đoạn cắt dài hơn 11:55:00 (YouTube giới hạn 12 tiếng)")
+    except ValueError as e:
+        j.errors.append(str(e))
+    try:
+        j.priority = int(float(ep.get("yt_priority") or 100))
+    except (TypeError, ValueError):
+        j.errors.append(f"yt_priority không hợp lệ: {ep.get('yt_priority')}")
     return j
